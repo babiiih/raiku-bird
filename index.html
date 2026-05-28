@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no"/>
+  <title>Flappy Graiku</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #000204;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+      font-family: 'Courier New', monospace;
+    }
+    canvas {
+      display: block;
+      border: 1px solid rgba(192,255,56,0.2);
+      box-shadow: 0 0 40px rgba(192,255,56,0.12), 0 0 80px rgba(192,255,56,0.05);
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// ── SPRITE SHEET ───────────────────────────────────────
+const SPRITE = new Image();
+SPRITE.src = 'graiku-sprite.png';
+// 5 frames: 0=idle, 1=flap-up, 2=mid, 3=glide, 4=dive
+const FRAME_W = 137, FRAME_H = 146, FRAME_COUNT = 5;
+let spriteReady = false;
+SPRITE.onload = () => { spriteReady = true; };
+
+const W = 400, H = 600;
+
+function resize() {
+  const s = Math.min(window.innerWidth * 0.98 / W, window.innerHeight * 0.98 / H);
+  canvas.width = W; canvas.height = H;
+  canvas.style.width  = (W * s) + 'px';
+  canvas.style.height = (H * s) + 'px';
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── CONSTANTS ──────────────────────────────────────────
+const GRAVITY  = 0.38;
+const FLAP_V   = -7.2;
+const PIPE_W   = 54;
+const PIPE_GAP = 160;
+const PIPE_SPD = 2.4;
+const PIPE_INT = 1800; // ms between pipes
+
+const NEON  = '#C0FF38';
+const WHITE = '#FDFDFF';
+const BLACK = '#000204';
+
+// ── AUDIO ──────────────────────────────────────────────
+let AC;
+function initAudio() {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+}
+function beep(freq, dur, type = 'square', vol = 0.12) {
+  try {
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.connect(g); g.connect(AC.destination);
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + dur);
+    o.start(); o.stop(AC.currentTime + dur);
+  } catch(e) {}
+}
+const sfxFlap  = () => beep(380, 0.07, 'square',   0.1);
+const sfxPoint = () => { beep(880, 0.09, 'sine', 0.13); setTimeout(() => beep(1100, 0.09, 'sine', 0.13), 90); };
+const sfxDie   = () => { beep(220, 0.25, 'sawtooth', 0.18); setTimeout(() => beep(110, 0.35, 'sawtooth', 0.18), 120); };
+
+// ── STATE ──────────────────────────────────────────────
+let state = 'start'; // start | play | dead
+let score = 0, best = 0, deathTimer = 0;
+let pipes = [], particles = [];
+let lastPipeTime = 0;
+let frame = 0, bgScroll = 0;
+
+const bird = { x: 110, y: H / 2, vy: 0, rot: 0, squish: 1, squishV: 0, wingUp: false, wingTimer: 0 };
+
+// Stars
+const stars = Array.from({ length: 55 }, () => ({
+  x: Math.random() * W, y: Math.random() * H * 0.8,
+  r: Math.random() * 1.3 + 0.2, twinkle: Math.random() * Math.PI * 2
+}));
+
+// ── DRAW: GRAIKU (sprite sheet) ────────────────────────
+// Frames: 0=idle  1=flap-up  2=wings-mid  3=glide  4=dive
+function getFrame(vy, wingTimer) {
+  if (wingTimer > 9) return 1;        // just flapped — wings up
+  if (wingTimer > 4) return 2;        // wings mid
+  if (vy < -2)       return 0;        // rising — idle/open
+  if (vy < 3)        return 3;        // gliding
+  return 4;                           // diving nose-down
+}
+
+function drawGraiku(x, y, rot, squish, wingTimer, vy) {
+  if (!spriteReady) return;
+
+  const frameIdx = getFrame(vy, wingTimer);
+  const dw = 70, dh = Math.round(70 * FRAME_H / FRAME_W); // ~74px display size
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.scale(1, squish);
+
+  // neon glow behind sprite
+  ctx.shadowColor = NEON;
+  ctx.shadowBlur = 18;
+
+  // draw sprite frame centred on (0,0)
+  ctx.imageSmoothingEnabled = false; // keep pixel art crisp
+  ctx.drawImage(
+    SPRITE,
+    frameIdx * FRAME_W, 0, FRAME_W, FRAME_H,  // source
+    -dw / 2, -dh / 2, dw, dh                   // dest centred
+  );
+
+  ctx.shadowBlur = 0;
+  ctx.restore();
+}
+
+// ── DRAW: PIPE ─────────────────────────────────────────
+function drawPipe(x, topH, botY) {
+  // Body gradient
+  const g = ctx.createLinearGradient(x, 0, x + PIPE_W, 0);
+  g.addColorStop(0, '#0b1802'); g.addColorStop(0.45, '#1e3d05'); g.addColorStop(1, '#0b1802');
+
+  ctx.shadowColor = 'rgba(192,255,56,0.3)'; ctx.shadowBlur = 8;
+  ctx.fillStyle = g;
+  ctx.fillRect(x, 0, PIPE_W, topH);
+  ctx.fillRect(x, botY, PIPE_W, H - botY);
+
+  // Caps
+  ctx.shadowColor = NEON; ctx.shadowBlur = 14;
+  ctx.fillStyle = '#2e5e08';
+  ctx.fillRect(x - 6, topH - 24, PIPE_W + 12, 24);
+  ctx.fillRect(x - 6, botY, PIPE_W + 12, 24);
+
+  // Cap shine
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(192,255,56,0.18)';
+  ctx.fillRect(x - 4, topH - 24, 5, 24);
+  ctx.fillRect(x - 4, botY, 5, 24);
+}
+
+// ── DRAW: BG ───────────────────────────────────────────
+function drawBG() {
+  // Sky
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#000204'); sky.addColorStop(0.65, '#010c00'); sky.addColorStop(1, '#000204');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+
+  // Stars twinkle
+  stars.forEach(s => {
+    const alpha = 0.3 + 0.55 * Math.abs(Math.sin(frame * 0.018 + s.twinkle));
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = WHITE;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+
+  // Ground
+  ctx.fillStyle = '#081300';
+  ctx.fillRect(0, H - 56, W, 56);
+
+  // Moving grid on ground
+  ctx.strokeStyle = 'rgba(192,255,56,0.07)'; ctx.lineWidth = 1;
+  const step = 30, off = bgScroll % step;
+  for (let x = -off; x < W; x += step) {
+    ctx.beginPath(); ctx.moveTo(x, H - 56); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = H - 56; y <= H; y += 18) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  // Ground glow line
+  ctx.strokeStyle = 'rgba(192,255,56,0.28)'; ctx.lineWidth = 1.5;
+  ctx.shadowColor = NEON; ctx.shadowBlur = 8;
+  ctx.beginPath(); ctx.moveTo(0, H - 56); ctx.lineTo(W, H - 56); ctx.stroke();
+  ctx.shadowBlur = 0;
+}
+
+// ── PARTICLES ──────────────────────────────────────────
+function spawnBurst(x, y) {
+  for (let i = 0; i < 14; i++) {
+    const a = (Math.PI * 2 / 14) * i;
+    const spd = 2.5 + Math.random() * 3;
+    particles.push({
+      x, y, vx: Math.cos(a) * spd, vy: Math.sin(a) * spd,
+      life: 1, r: 2.5 + Math.random() * 2.5,
+      col: Math.random() > 0.4 ? NEON : WHITE
+    });
+  }
+}
+
+function tickParticles() {
+  particles = particles.filter(p => p.life > 0);
+  particles.forEach(p => {
+    p.x += p.vx; p.y += p.vy; p.vy += 0.12; p.life -= 0.035;
+    ctx.globalAlpha = p.life;
+    ctx.shadowColor = p.col; ctx.shadowBlur = 8;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2); ctx.fill();
+  });
+  ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+}
+
+// ── COLLISION ──────────────────────────────────────────
+function hit() {
+  const bx = bird.x, by = bird.y, br = 17;
+  if (by + br >= H - 57 || by - br <= 2) return true;
+  for (const p of pipes) {
+    if (bx + br > p.x + 4 && bx - br < p.x + PIPE_W - 4)
+      if (by - br < p.topH || by + br > p.botY) return true;
+  }
+  return false;
+}
+
+// ── INPUT ──────────────────────────────────────────────
+function flap() {
+  initAudio();
+  if (state === 'start') { startGame(); return; }
+  if (state === 'dead')  { if (deathTimer > 25) startGame(); return; }
+  bird.vy = FLAP_V;
+  bird.squishV = -0.06;
+  bird.squish = 1.35;
+  bird.wingTimer = 12;
+  sfxFlap();
+}
+
+canvas.addEventListener('click',     flap);
+canvas.addEventListener('touchstart', e => { e.preventDefault(); flap(); }, { passive: false });
+window.addEventListener('keydown',    e => { if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); flap(); } });
+
+// ── GAME ───────────────────────────────────────────────
+function startGame() {
+  bird.x = 110; bird.y = H / 2; bird.vy = 0; bird.rot = 0;
+  bird.squish = 1; bird.squishV = 0; bird.wingTimer = 0;
+  pipes = []; particles = [];
+  score = 0; deathTimer = 0;
+  lastPipeTime = performance.now();
+  state = 'play';
+}
+
+// ── SCREENS ────────────────────────────────────────────
+function drawStart() {
+  ctx.fillStyle = 'rgba(0,2,4,0.45)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.shadowColor = NEON; ctx.shadowBlur = 32;
+  ctx.fillStyle = NEON;
+  ctx.font = 'bold 44px "Courier New"'; ctx.fillText('FLAPPY', W / 2, H / 2 - 90);
+  ctx.font = 'bold 56px "Courier New"'; ctx.fillText('GRAIKU', W / 2, H / 2 - 28);
+
+  ctx.shadowBlur = 6; ctx.fillStyle = WHITE;
+  ctx.font = '15px "Courier New"'; ctx.fillText('TAP  /  SPACE  /  CLICK', W / 2, H / 2 + 36);
+
+  if (best > 0) {
+    ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(192,255,56,0.55)';
+    ctx.font = '13px "Courier New"'; ctx.fillText('BEST: ' + best, W / 2, H / 2 + 68);
+  }
+
+  ctx.shadowBlur = 0; ctx.fillStyle = 'rgba(192,255,56,0.25)';
+  ctx.font = '11px "Courier New"'; ctx.fillText('raiku.com', W / 2, H - 18);
+}
+
+function drawHUD() {
+  ctx.textAlign = 'center';
+  ctx.shadowColor = NEON; ctx.shadowBlur = 24;
+  ctx.fillStyle = NEON;
+  ctx.font = 'bold 54px "Courier New"'; ctx.fillText(score, W / 2, 80);
+  ctx.shadowBlur = 0;
+}
+
+function drawDead() {
+  if (deathTimer < 22) return;
+
+  ctx.fillStyle = 'rgba(0,2,4,0.72)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+
+  ctx.shadowColor = '#ff3333'; ctx.shadowBlur = 22;
+  ctx.fillStyle = '#ff6666';
+  ctx.font = 'bold 46px "Courier New"'; ctx.fillText('GAME OVER', W / 2, H / 2 - 72);
+
+  ctx.shadowColor = NEON; ctx.shadowBlur = 18;
+  ctx.fillStyle = WHITE; ctx.font = '15px "Courier New"';
+  ctx.fillText('SCORE', W / 2, H / 2 - 16);
+
+  ctx.fillStyle = NEON; ctx.font = 'bold 66px "Courier New"';
+  ctx.fillText(score, W / 2, H / 2 + 22);
+
+  if (score > 0 && score >= best) {
+    ctx.font = '13px "Courier New"'; ctx.fillText('✦ NEW BEST ✦', W / 2, H / 2 + 58);
+  } else if (best > 0) {
+    ctx.fillStyle = 'rgba(192,255,56,0.5)';
+    ctx.font = '13px "Courier New"'; ctx.fillText('BEST: ' + best, W / 2, H / 2 + 58);
+  }
+
+  ctx.shadowBlur = 0; ctx.fillStyle = WHITE;
+  ctx.font = '13px "Courier New"'; ctx.fillText('TAP TO TRY AGAIN', W / 2, H / 2 + 95);
+}
+
+// ── MAIN LOOP (rAF only — no double loop) ─────────────
+function loop(now) {
+  requestAnimationFrame(loop); // schedule next frame FIRST
+  frame++;
+
+  // ── UPDATE ─────────────────────────────────────────
+  if (state === 'play') {
+    bgScroll += PIPE_SPD;
+
+    // Physics
+    bird.vy = Math.min(bird.vy + GRAVITY, 13);
+    bird.y  = Math.max(25, bird.y + bird.vy);
+    bird.rot = Math.max(-0.5, Math.min(1.3, bird.vy * 0.068));
+
+    // Squish spring
+    bird.squish  += bird.squishV;
+    bird.squishV += (1 - bird.squish) * 0.28;
+    bird.squishV *= 0.65;
+    bird.squish   = Math.max(0.6, Math.min(1.5, bird.squish));
+
+    // Wing flap anim
+    if (bird.wingTimer > 0) bird.wingTimer--;
+    bird.wingUp = bird.wingTimer > 6;
+
+    // Spawn pipe
+    if (now - lastPipeTime > PIPE_INT) {
+      const minTop = 80, maxTop = H - 56 - PIPE_GAP - 80;
+      const topH = minTop + Math.random() * (maxTop - minTop);
+      pipes.push({ x: W + 8, topH, botY: topH + PIPE_GAP, scored: false });
+      lastPipeTime = now;
+    }
+
+    // Move pipes
+    for (const p of pipes) p.x -= PIPE_SPD;
+    pipes = pipes.filter(p => p.x + PIPE_W > -10);
+
+    // Score
+    for (const p of pipes) {
+      if (!p.scored && p.x + PIPE_W < bird.x) {
+        p.scored = true; score++;
+        if (score > best) best = score;
+        sfxPoint();
+        spawnBurst(bird.x, bird.y - 28);
+      }
+    }
+
+    // Collision
+    if (hit()) {
+      state = 'dead'; deathTimer = 0;
+      sfxDie();
+      spawnBurst(bird.x, bird.y);
+    }
+  }
+
+  if (state === 'dead') {
+    deathTimer++;
+    bgScroll += 0.6;
+    bird.vy = Math.min(bird.vy + GRAVITY * 0.7, 12);
+    bird.y += bird.vy;
+    bird.rot = Math.min(bird.rot + 0.09, Math.PI);
+    if (bird.wingTimer > 0) bird.wingTimer--;
+  }
+
+  if (state === 'start') {
+    bird.x = W / 2;
+    bird.y = H / 2 + Math.sin(frame * 0.048) * 9;
+    bird.rot = Math.sin(frame * 0.048) * 0.1;
+    bird.wingTimer = (frame % 30) < 15 ? 10 : 0;
+    bgScroll += 0.5;
+  }
+
+  // ── DRAW ──────────────────────────────────────────
+  drawBG();
+  pipes.forEach(p => drawPipe(p.x, p.topH, p.botY));
+
+  // Bird (flicker on fresh death)
+  const showBird = !(state === 'dead' && deathTimer < 12 && deathTimer % 4 < 2);
+  if (showBird) drawGraiku(bird.x, bird.y, bird.rot, bird.squish, bird.wingTimer, bird.vy);
+
+  tickParticles();
+
+  if (state === 'play')  drawHUD();
+  if (state === 'start') drawStart();
+  if (state === 'dead')  drawDead();
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
